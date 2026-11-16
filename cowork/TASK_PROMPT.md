@@ -76,6 +76,15 @@ Az **`i`-ben (2026-11-16, folyamat-audit)** — kevesebb hurok, kevesebb törés
 6. **git:** 5 perces időkorlát, és soha nem kér jelszót interaktívan.
 7. Kikerült: a két URL-es oldal-ellenőrzés (a github.io csak átirányít) és a
    OneDrive-kontra-bemeneti mappa összevetés (a bemenet maga a OneDrive-mappa).
+8. **Kód-szinkron a heti futás része** (Gellért kérése: jóváhagyás nélkül,
+   automatikusan): a `sync-cowork` a futás végén a repóba viszi a megváltozott
+   `cowork/` fájlokat; push-blokknál böngészővel. Ha nincs kódváltozás, nincs
+   teendő. Lásd „Kód-szinkron".
+
+**Normál működésben sehol nincs emberi jóváhagyás:** sem az adat-, sem a
+kód-publikálás, sem a böngészős tartalék nem vár Gellértre. Megállás és
+jelzés csak hibánál van (bejelentkező oldal, külső módosítás a repóban,
+titoknak látszó szöveg, olvashatatlan fájl).
 
 ---
 
@@ -102,8 +111,10 @@ JSON-ra, ami connector-szövegből készült.
    egyszer `docx-relink`.
 4. **Link-pótlás** — 4/A friss kör; hétfőn 4/B backlog-kör is.
 5. **Publikálás:** `python3 -B <mappa>/cowork/runner.py publish` — MINDIG,
-   utolsó író lépésként. Ha `PUSH BLOKKOLVA`: „Tartalék-publikálás".
-6. **Zárás**: jelentés + egyszeri oldal-ellenőrzés.
+   utolsó adat-író lépésként. Ha `PUSH BLOKKOLVA`: „Tartalék-publikálás".
+6. **Kód-szinkron:** `python3 -B <mappa>/cowork/runner.py sync-cowork` — MINDIG.
+   Általában „nincs teendő". Ha `PUSH BLOKKOLVA`: „Kód-szinkron".
+7. **Zárás**: jelentés + egyszeri oldal-ellenőrzés.
 
 Egy író parancs (`apply`, `relink-apply`, `docx-relink`) `PUSH BLOKKOLVA` vagy
 `FÜGGŐ PUBLIKÁLÁSHOZ FŰZVE` kimenete NEM hiba és NEM ok az újrafuttatásra:
@@ -607,6 +618,34 @@ változatra épít, a `scan` a már feldolgozott körképet `FÜGGŐ:` sorral je
 
 ---
 
+## Kód-szinkron (`sync-cowork`, minden futás végén)
+
+A repóban a pipeline kódjának másolata is van (`cowork/`, és a watchdog a
+`.github/workflows/sajtofigyelő.yml` néven). A `sync-cowork` összeveti a
+lokális fájlokkal. Kimenetek:
+
+- „A repo már szinkronban van — nincs teendő." → kész (ez a megszokott eset).
+- `PUSH OK` → kész.
+- `PUSH BLOKKOLVA: … KÓD-SZINKRON böngészővel …` → a runner a változott
+  fájlokat a repóbeli nevükön a `work/publish_kod/` alá tette, és mappánként
+  kiírta: `<upload-URL> <- work/publish_kod/<útvonal>, …`. **Mappánként EGY
+  feltöltés**, ugyanúgy, mint a Tartalék-publikálás 2–6. lépése: `navigate` a
+  kiírt URL-re → `find` a fájl-input → `file_upload` a kiírt fájlokkal, a
+  Windows-útvonal: `C:\Users\toth.gellert\Claude\Projects\Sajtófigyelés\work\publish_kod\…`
+  (pl. `…\work\publish_kod\cowork\runner.py`) → `get_page_text`: a listában
+  PONTOSAN a kiírt fájlnevek legyenek (más név = új fájl a régi helyett — ne
+  commitolj) → commit-üzenet: a kiírt → „Commit directly to the main branch" →
+  „Commit changes". Utána: `runner.py sync-cowork --dry-run` → „nincs teendő".
+  Ha nem: jelezd, ne próbálkozz újra.
+- `HIBA: … titoknak látszó szöveg (PAT)` → NE töltsd fel semmilyen úton;
+  jelezd a zárás első sorában.
+
+**Felhatalmazás:** Gellért 2026-11-16-án kérte, hogy ez jóváhagyás nélkül,
+automatikusan menjen — kizárólag a runner által kiírt fájlokat, kizárólag a
+kiírt `t0thgellert/sajto` upload-URL-ekre.
+
+---
+
 ## Zárás
 
 A végén foglald össze:
@@ -614,6 +653,7 @@ A végén foglald össze:
 - hány fájlt dolgoztál fel, hány új cikk, publikálás: `PUSH OK`, vagy
   `PUSH BLOKKOLVA → TARTALÉK: PUBLIKÁLVA OK`, vagy hogy hol akadt el, és
   függ-e még (pending.json `allapot`),
+- kód-szinkron: „nincs teendő" / hány fájl ment fel / hol akadt el,
 - **link-pótlás:** hány link került be, hány cikk lett lezárva (`nincs`), hány
   lett elutasítva és miért, hány sikertelen keresést naplóztál, és mennyi
   maradt a backlogban (a `relink-list` `stderr`-sora),

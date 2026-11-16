@@ -21,7 +21,9 @@ A Cowork scheduled task ezt a scriptet használja. Alparancsok:
   sync-cowork [--dry-run]   – a lokális cowork/*.py, *.md és a watchdog.yml
                               feltöltése a repóba (az `apply` csak a
                               docs/index.html-t commitolja, ezért a repóbeli
-                              instrukció külön szinkron nélkül elavul)
+                              instrukció külön szinkron nélkül elavul). A heti
+                              futás része; push-blokknál work/publish_kod/ +
+                              böngészős feltöltés (TASK_PROMPT.md, Kód-szinkron)
   kezi-javitas <json> [--dry-run]
                             – kézi link-javítás id alapján: URL beírása,
                               cseréje vagy törlése (meglévő URL-t is felülír)
@@ -1549,8 +1551,17 @@ WORKFLOW_SRC = "watchdog.yml"
 WORKFLOW_DST = ".github/workflows/sajtofigyelő.yml"
 
 
+PUBLISH_KOD = WORK / "publish_kod"   # kód-szinkron böngészős feltöltéshez
+
+
 def cmd_sync_cowork(dry_run=False):
-    """A lokális cowork/ fájlok és a watchdog feltöltése a repóba."""
+    """A lokális cowork/ fájlok és a watchdog feltöltése a repóba.
+
+    A heti futás része (2026-11-16, Gellért: jóváhagyás nélkül, automatikusan).
+    Ha a push blokkolva van, a változott fájlokat a repóbeli nevükön a
+    work/publish_kod/ alá teszi, és kiírja, melyik mappát melyik URL-re kell
+    böngészővel feltölteni (TASK_PROMPT.md, Kód-szinkron). Titoknak látszó
+    szöveget (PAT) tartalmazó fájlt nem szinkronizál — a repó nyilvános."""
     here = Path(__file__).resolve().parent
     repo = clone_repo(read_only=dry_run, pure=True)
     try:
@@ -1563,6 +1574,9 @@ def cmd_sync_cowork(dry_run=False):
                 continue
             dst = repo / dst_rel
             txt = src.read_text(encoding="utf-8")
+            if _redact(txt) != txt:
+                raise RuntimeError(f"{name}: titoknak látszó szöveg (PAT) van benne — "
+                                   "a nyilvános repóba nem szinkronizálom. Vedd ki belőle.")
             if dst.exists() and dst.read_text(encoding="utf-8") == txt:
                 print(f"változatlan: {dst_rel}")
                 continue
@@ -1576,11 +1590,25 @@ def cmd_sync_cowork(dry_run=False):
         if dry_run:
             print(f"\nDRY-RUN: {len(changed)} fájl frissülne, nincs commit/push.")
             return
+        msg = f"cowork/ és a watchdog szinkronba tétele ({len(changed)} fájl)"
         _run(["git", "add", "--"] + changed, cwd=repo)
-        _run(["git", "commit", "-m",
-              f"cowork/ és a watchdog szinkronba tétele ({len(changed)} fájl)"],
-             cwd=repo)
-        _push_with_retry(repo)
+        _run(["git", "commit", "-m", msg], cwd=repo)
+        try:
+            _push_with_retry(repo, stage=False)
+        except PushBlocked:
+            mappak = {}
+            for rel in changed:
+                (PUBLISH_KOD / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(repo / rel, PUBLISH_KOD / rel)
+                mappak.setdefault(rel.rpartition("/")[0], []).append(rel)
+            sorok = [f"  {'https://' + REPO_URL.removesuffix('.git')}/upload/main/{d} <- "
+                     + ", ".join(f"work/publish_kod/{r}" for r in rels)
+                     for d, rels in mappak.items()]
+            raise PushBlocked(
+                "a Cowork sandbox blokkolja a git push-t — KÓD-SZINKRON böngészővel "
+                f"(TASK_PROMPT.md, Kód-szinkron), commit-üzenet: '{msg}'. Mappánként "
+                "egy feltöltés, a fájlok PONTOSAN ezen a néven:\n" + "\n".join(sorok)
+                + "\nUtána: runner.py sync-cowork --dry-run → 'nincs teendő'.")
         print("PUSH OK")
     finally:
         shutil.rmtree(repo, ignore_errors=True)
