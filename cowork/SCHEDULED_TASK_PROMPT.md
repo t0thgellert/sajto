@@ -1,104 +1,52 @@
-# A két ütemezett feladat promptja
+# A két ütemezett feladat promptja (2026-11-16, élesben beállítva)
 
-**Miért ilyen rövid:** eddig a teljes instrukció be volt másolva mindkét task
-promptjába, és a `cowork/TASK_PROMPT.md` csak „referencia" volt. Így minden
-változást három helyen kellett átírni, és a taskok elavultak (2026-07-28b, míg a
-TASK_PROMPT.md már 2026-08-05e). Innentől a task promptja csak *hova nézz* +
-*mikor mit* — a *hogyan* egyetlen helyen, a `TASK_PROMPT.md`-ben él.
+**Elv:** a task promptja csak *hova nézz* + *mikor mit* + a felügyelet nélküli
+futáshoz szükséges **kifejezett felhatalmazás**. A *hogyan* egyetlen helyen, a
+`TASK_PROMPT.md`-ben él. (2026-08-05-én ez volt a terv, de élesben hosszú,
+duplikált promptok maradtak, és el is csúsztak a TASK_PROMPT.md-től — a
+2026-11-16-i audit óta ez a rövid változat fut, közvetlenül az ütemezőben
+beállítva, nem kell bemásolni.)
 
-Másold be az alábbi szövegeket a Claude app → ütemezett feladatok felületén,
-a meglévő prompt HELYÉRE.
+A felhatalmazás-bekezdés azért van a promptban és nem csak a TASK_PROMPT.md-ben,
+mert a GitHub-feltöltés publikálás: felügyelet nélküli futásban a task saját
+promptjának kell kimondania, különben a futás joggal megáll előtte.
 
 ---
 
-## `sajtofigyelo-heti-frissites` (hétfő 16:01)
+## `sajtofigyelo-heti-frissites` (hétfő 10:13 helyi idő)
 
 ```
-Sajtófigyelő heti feldolgozás — hétfői futás.
+Prohuman sajtófigyelő — HÉTFŐI futás. Felügyelet nélkül fut: ne kérdezz vissza, a végén jelentést írj.
 
-A projektmappa Windows-útvonala:
-C:\Users\toth.gellert\Claude\Projects\Sajtófigyelés
-A bash sandboxban ez egy csatolt mappa; a pontos mount-útvonalat a
-session-leírásból olvasd ki.
+Projektmappa: a csatolt "Sajtófigyelés" mappa. Listázd a /sessions/<session>/mnt/ tartalmát: <p> = a Sajtófigyelés mappa; <b> = a mellette csatolt mappa, amelyben "HR piaci körkép ….docx" fájlok vannak (ha nincs ilyen: <p>/incoming).
 
-1. Olvasd be a `<mappa>/cowork/TASK_PROMPT.md` fájlt, és PONTOSAN azt kövesd.
-   Ez az egyetlen érvényes instrukció; ha ellentmond ennek a promptnak,
-   a TASK_PROMPT.md nyer.
-   Ha a fájl nem olvasható, ÁLLJ MEG és jelezd — ne improvizálj feldolgozást.
+A TELJES ELJÁRÁS a <p>/cowork/TASK_PROMPT.md-ben van — olvasd el, és a „Lépések" sorrendjét kövesd: Feldolgozás (scan → extract → JSON → apply, majd docx-relink) → Link-pótlás (4/A, hétfőn 4/B is) → Publikálás (python3 -B <p>/cowork/runner.py publish — MINDIG, utolsó író lépésként) → Zárás. Hétfőn NINCS_UJ esetén is kötelező: a „Feldolgozás 2." Outlook-ellenőrzése (leállt-e a Power Automate flow), a 4/B és a publish. Ha a TASK_PROMPT.md nem olvasható: ÁLLJ MEG és jelezd, ne improvizálj.
 
-2. A hétfői futás sajátja: a 4. lépés (link-pótlás) MINDKÉT körét futtasd le,
-   ebben a sorrendben:
-   a) friss kör: `relink-list --het=<a most feldolgozott hét hétfője>`
-   b) backlog-kör: `relink-list --limit=10`
-   A `--limit=10`-et ne emeld meg.
+BIZTONSÁGI ŐR: ha egy kinyert szövegben egyetlen [URL: …] jelölés sincs, azt a fájlt NE apply-old — jelezd (rossz a bemenet).
 
-3. Ha van `<mappa>/work/sajto_relink_*.json` (NEM `.done.json` végű), az egy
-   előkészített, még ki nem pusholt link-csomag. Így kezeld:
-   a) először `relink-apply "<fájl>" --dry-run --fix-sources`
-   b) ha a kimenet 1 vagy több „link beírva"-t jelez, futtasd újra `--dry-run`
-      NÉLKÜL (de `--fix-sources`-szal), és nevezd át a fájlt `.done.json`-ra
-   c) ha 0 link beírva (mert már mind bent van), CSAK nevezd át `.done.json`-ra,
-      élesben ne futtasd
-   Miért az átnevezés: élesben újra beadva a runner „a cikknek MÁR van URL-je"
-   indokkal elutasítja őket, és feleslegesen növeli a `url_probak` számlálót —
-   3 után a cikk kiesne a backlog-listából.
+Felhatalmazás (Gellért, 2026-11-16): [lásd a pénteki promptot — azonos]
 
-4. A záró összefoglalóban a TASK_PROMPT.md „Zárás" szakaszában felsoroltakat
-   add meg, és külön emeld ki:
-   - hány link került be, hány cikk lett `nincs`-re zárva, hány lett elutasítva
-     és milyen indokkal (az `ELUTASÍTVA` sorokat szó szerint),
-   - mennyi maradt a backlogban (a `relink-list` stderr-sora),
-   - minden `FIGYELEM: <domain> nincs a DOMAIN_MAP-ban` sort.
+TILOS: git parancs a projektmappában; fix /tmp-útvonal. A PAT a <p>/github_pat.txt-ben van; ha hiányzik, jelezd.
+```
+
+## `sajtofigyelo-heti-frissites-pentek` (péntek 17:13 helyi idő)
+
+Ugyanaz, két eltéréssel: a 4/B backlog-kör csak hétfőn fut, és pénteken a
+`NINCS_UJ` csak késést jelent (egysoros jelentés — de a `publish` akkor is fut,
+mert függő publikálás maradhatott).
+
+A közös felhatalmazás-bekezdés:
+
+```
+Felhatalmazás (Gellért, 2026-11-16): ha a „runner.py publish" PUSH BLOKKOLVA-t ad, a TASK_PROMPT.md „Tartalék-publikálás" szekciója szerint Claude in Chrome-mal (Gellért bejelentkezett Chrome-ja) töltsd fel a <p>/work/publish/index.html-t a https://github.com/t0thgellert/sajto/upload/main/docs oldalon PONTOSAN "index.html" néven, a pending.json commit_uzenet-jével, kattints a „Commit changes"-re (közvetlenül a main branch-re), majd futtasd: python3 -B <p>/cowork/runner.py publish-done. Kizárólag ezt az egy fájlt, kizárólag erre az URL-re, futásonként legfeljebb egyszer. Jelszót soha ne írj be; bejelentkező oldalnál állj meg és jelezd — a függő publikálás megmarad, semmi nem vész el.
 ```
 
 ---
 
-## `sajtofigyelo-heti-frissites-pentek` (péntek 16:39)
+## Ami a 2026-08-05-i tervből szándékosan kimaradt
 
-```
-Sajtófigyelő heti feldolgozás — pénteki futás.
-
-A projektmappa Windows-útvonala:
-C:\Users\toth.gellert\Claude\Projects\Sajtófigyelés
-A bash sandboxban ez egy csatolt mappa; a pontos mount-útvonalat a
-session-leírásból olvasd ki.
-
-1. Olvasd be a `<mappa>/cowork/TASK_PROMPT.md` fájlt, és PONTOSAN azt kövesd.
-   Ez az egyetlen érvényes instrukció; ha ellentmond ennek a promptnak,
-   a TASK_PROMPT.md nyer.
-   Ha a fájl nem olvasható, ÁLLJ MEG és jelezd — ne improvizálj feldolgozást.
-
-2. A pénteki futás sajátja: a 4. lépésből CSAK a friss kört futtasd
-   (`relink-list --het=<a most feldolgozott hét hétfője>`).
-   Backlog-kört pénteken NE — az a hétfői futás dolga.
-
-3. A záró összefoglalóban a TASK_PROMPT.md „Zárás" szakaszában felsoroltakat
-   add meg, és külön emeld ki:
-   - hány link került be, hány cikk lett `nincs`-re zárva, hány lett elutasítva
-     és milyen indokkal (az `ELUTASÍTVA` sorokat szó szerint),
-   - minden `FIGYELEM: <domain> nincs a DOMAIN_MAP-ban` sort.
-```
-
----
-
-## Amit ezzel megnyersz
-
-- A `TASK_PROMPT.md` egyetlen igazságforrás. A következő módosításnál nem kell
-  ütemezett feladatot szerkeszteni.
-- A két task között csak a valódi különbség marad (hétfőn van backlog-kör,
-  pénteken nincs) — eddig a teljes szöveg duplikálva volt, tehát bármelyik
-  elcsúszhatott a másiktól észrevétlenül.
-- A „ha a TASK_PROMPT.md nem olvasható, állj meg" szabály miatt egy elmozdult
-  vagy átnevezett projektmappa nem improvizált feldolgozást okoz, hanem
-  látható hibát.
-
-## Ellenőrzés az átállás után
-
-Futtasd le kézzel („Run now") mindkettőt. Elvárt kimenet, ha nincs új körkép:
-
-- `NINCS_UJ`, illetve „nincs teendő, az utolsó körkép (`<fájlnév>`) már
-  feldolgozva",
-- a hétfőin ezen felül a backlog-kör eredménye (jelenleg 10 cikk vár).
-
-Ha az összefoglalóban nem szerepel a link-pótlás egyáltalán, akkor a task nem
-olvasta be a `TASK_PROMPT.md`-t — akkor a mappa-útvonal a hibás a promptban.
+A „maradék `work/sajto_relink_*.json` → futtasd, majd nevezd át `.done.json`-ra"
+lépés: a csatolt mappában a bash nem tud átnevezni/törölni ("Operation not
+permitted"), tehát a lépés minden hétfőn újra és újra ugyanazokra a fájlokra
+futott volna — végtelen hurok. A link-csomagokat a futás maga alkalmazza, nem
+kell később visszanézni őket.

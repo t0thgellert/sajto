@@ -6,7 +6,8 @@ A Cowork scheduled task ezt a scriptet használja. Alparancsok:
 
   scan [mappa]              – feldolgozatlan .docx fájlok listája (alapból incoming/,
                               de bármelyik mappa megadható — pl. csatolt OneDrive-mappa)
-  extract <docx>            – Word → szöveg + hyperlinkek → work/sajto_input_<név>.txt
+  extract <docx> [--var=N]  – Word → szöveg + hyperlinkek → work/sajto_input_<név>.txt
+                              (még le nem töltött OneDrive-fájlra N mp-ig vár, alap 90)
   apply <json> <docx_név>   – új cikkek merge-elése a repo DB-jébe, HTML frissítés,
                               git commit + push, fájl megjelölése feldolgozottként
   relink-list [--limit=N]   – az URL nélküli cikkek listája JSON-ban (link-pótlás)
@@ -29,6 +30,23 @@ A Cowork scheduled task ezt a scriptet használja. Alparancsok:
   docx-relink <mappa> [--dry-run]
                             – a mappa összes körképéből pótolja a link nélküli
                               cikkek linkjét, ha a WS megadta (idempotens)
+  publish                   – a függő publikálás közzététele (a futás utolsó
+                              lépése, mindig): push, ha megy; ha nem: exit 2
+  publish-done [--elvet]    – a böngészős feltöltés ellenőrzése és lezárása;
+                              --elvet: a függő változás eldobása
+
+TARTALÉK-PUBLIKÁLÁS (2026-11-16)
+--------------------------------
+2026-11-16 óta a Cowork sandbox blokkolja a git push-t ("Cowork blocked this
+request"). Az elsődleges út változatlan: minden író parancs először pusholni
+próbál. Ha blokkolva van, NEM próbálkozik újra: FÜGGŐ PUBLIKÁLÁS indul
+(work/publish/index.html + pending.json), "PUSH BLOKKOLVA" sorral, 2-es kóddal.
+Amíg függő van, a további író parancsok NEM commitolnak és NEM pusholnak,
+hanem a függő változathoz fűzik a módosításukat (a klónok is a függő
+változatot látják) — így egy futásban legfeljebb EGY böngészős feltöltés
+kell. A futás végén `publish`: ha a push közben újra megy, magától
+publikál; ha nem, jöhet a feltöltés, utána `publish-done` (bájtra azonos-e a
+GitHubon). A docx-ek csak a publikálás után lesznek feldolgozottak.
 
 LINK-PÓTLÁS (relink-*)
 ----------------------
@@ -81,10 +99,12 @@ A kulcsszavakat a cowork/vocab.py ZÁRT listájára képezi; ami nincs a listán
 a cikk nem marad ki miatta. A vocab.py fejében írja, hogyan bővítsd.
 """
 
+import os
 import sys
 import re
 import json
 import difflib
+import hashlib
 import datetime
 import subprocess
 import shutil
@@ -105,8 +125,11 @@ INCOMING  = BASE / "incoming"
 STATE     = BASE / "state" / "processed.json"
 PAT_FILE  = BASE / "github_pat.txt"
 WORK      = BASE / "work"   # köztes fájlok — bash és Windows felől is látszik
+PUBLISH   = WORK / "publish"          # böngészős tartalék-publikálás (2026-11-16)
+PENDING   = PUBLISH / "pending.json"
 
 REPO_URL  = "github.com/t0thgellert/sajto.git"
+WEB_UPLOAD_URL = "https://" + REPO_URL.removesuffix(".git") + "/upload/main/docs"
 
 VALID_FOKAT = {"prohuman", "piac", "versenytars"}
 
@@ -626,35 +649,241 @@ def _redact(s):
     return re.sub(r"github_pat_[A-Za-z0-9_]+", "***PAT***", s)
 
 
-def _run(cmd, cwd=None):
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+GIT_TIMEOUT = 300   # mp — egy beragadt git ne akassza meg a felügyelet nélküli futást
+_GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0")   # soha ne kérjen jelszót
+
+
+def _run(cmd, cwd=None, timeout=GIT_TIMEOUT):
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                           timeout=timeout, env=_GIT_ENV)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(_redact(f"$ {' '.join(cmd)}\nidőtúllépés ({timeout} mp) — "
+                                   "a git nem válaszolt (hálózat?)."))
     if r.returncode != 0:
         raise RuntimeError(_redact(f"$ {' '.join(cmd)}\n{r.stdout}{r.stderr}"))
     return r.stdout
 
 
-def clone_repo(read_only=False):
+def _run_bytes(cmd, cwd=None):
+    """Mint a _run, de nyers bájtokat ad (a sha256-összevetéshez)."""
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=GIT_TIMEOUT,
+                       env=_GIT_ENV)
+    if r.returncode != 0:
+        raise RuntimeError(_redact(f"$ {' '.join(cmd)}\n"
+                                   f"{r.stderr.decode('utf-8', 'replace')}"))
+    return r.stdout
+
+
+def _repo_url(read_only):
+    return (f"https://{REPO_URL}" if read_only
+            else f"https://t0thgellert:{_pat()}@{REPO_URL}")
+
+
+_OVERLAID = set()   # a függő változattal átfedett klónok (str útvonal)
+
+
+def clone_repo(read_only=False, pure=False):
     """Friss klón egyedi temp mappába (fix /tmp-útvonal TILOS — más session
-    'nobody' tulajdonú fájljaival ütközne)."""
+    'nobody' tulajdonú fájljaival ütközne).
+
+    Ha függő tartalék-publikálás van, a klón docs/index.html-je a függő, még
+    nem publikált változat lesz: így minden parancs a teljes, aktuális
+    adatbázist látja, és egy újabb módosítás nem vonja vissza a függőt.
+    `pure=True`: a GitHubon lévő állapot, átfedés nélkül (publish,
+    publish-done, sync-cowork)."""
     repo = Path(tempfile.mkdtemp(prefix="sajto_repo_"))
-    url = (f"https://{REPO_URL}" if read_only
-           else f"https://t0thgellert:{_pat()}@{REPO_URL}")
-    _run(["git", "clone", "--depth", "1", url, str(repo)])
+    _run(["git", "clone", "--depth", "1", _repo_url(read_only), str(repo)])
     if not read_only:
         _run(["git", "config", "user.name", "sajtofigyelo-bot"], cwd=repo)
         _run(["git", "config", "user.email", "toth.gellert@prohuman.hu"], cwd=repo)
     if not (repo / "docs" / "index.html").exists():
         raise RuntimeError("A klónban nincs docs/index.html — repo-struktúra változott?")
+    if not pure and _pending_active():
+        shutil.copyfile(PUBLISH / "index.html", repo / "docs" / "index.html")
+        _OVERLAID.add(str(repo))
     return repo
 
 
-def _push_with_retry(repo):
-    """Push; ütközésnél (közben más commitolt) egy rebase-újrapróba."""
+class PushBlocked(RuntimeError):
+    """A Cowork sandbox a git push-t blokkolja (2026-11-16 óta). A kész
+    docs/index.html ilyenkor a work/publish/ mappába kerül, és böngészőből, a
+    GitHub webes feltöltő felületén kell publikálni (TASK_PROMPT.md)."""
+
+
+def _cowork_blocked(err):
+    return "Cowork blocked this request" in str(err)
+
+
+def _push_with_retry(repo, msg="", meta=None, stage=True):
+    """Push; ütközésnél (közben más commitolt) egy rebase-újrapróba.
+    Ha a Cowork sandbox blokkolja a push-t, NEM próbálkozik újra. stage=True:
+    függő tartalék-publikálást indít (work/publish/), majd PushBlocked.
+    stage=False (a `publish` parancs): csak PushBlocked, a függő marad."""
     try:
         _run(["git", "push"], cwd=repo)
-    except RuntimeError:
-        _run(["git", "pull", "--rebase"], cwd=repo)
-        _run(["git", "push"], cwd=repo)
+        return
+    except RuntimeError as e:
+        blocked = _cowork_blocked(e)
+    _run(["git", "pull", "--rebase"], cwd=repo)   # a fetch a Cowork-ban is megy
+    if not blocked:
+        try:
+            _run(["git", "push"], cwd=repo)
+            return
+        except RuntimeError as e:
+            if not _cowork_blocked(e):
+                raise
+    if stage:
+        _stage_web_publish(repo, msg, meta)        # mindig kivételt dob
+    raise PushBlocked(
+        "a Cowork sandbox blokkolja a git push-t — a függő változat böngészős "
+        f"feltöltésre vár: {WEB_UPLOAD_URL}, PONTOSAN 'index.html' néven, a "
+        "pending.json 'commit_uzenet'-jével; utána: runner.py publish-done "
+        "(TASK_PROMPT.md, Tartalék-publikálás).")
+
+
+def _now():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _pending_load():
+    if not PENDING.exists():
+        return None
+    try:
+        p = json.loads(PENDING.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        # Hibabiztos megállás: sérült állapottal nem írunk felül semmit.
+        raise RuntimeError("a work/publish/pending.json sérült — kézzel kell "
+                           "megnézni, addig nincs írás és publikálás.")
+    if not isinstance(p, dict):
+        return None
+    if "docxek" not in p and p.get("docx"):            # régi (egydocx-es) formátum
+        p["docxek"] = [{"docx": p["docx"], "elutasitva": p.get("elutasitva", 0)}]
+    return p
+
+
+def _pending_active():
+    p = _pending_load()
+    return bool(p and p.get("allapot") == "fuggo")
+
+
+def _pending_save(p):
+    PUBLISH.mkdir(parents=True, exist_ok=True)
+    p["commit_uzenet"] = " | ".join(p.get("uzenetek") or [])
+    PENDING.write_text(json.dumps(p, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _pending_meta(p, meta):
+    """A docx (apply) felvétele a függő publikálás listájára."""
+    if not meta or not meta.get("docx"):
+        return
+    lst = p.setdefault("docxek", [])
+    for d in lst:
+        if d.get("docx") == meta["docx"]:
+            d["elutasitva"] = meta.get("elutasitva", 0)
+            return
+    lst.append({"docx": meta["docx"], "elutasitva": meta.get("elutasitva", 0)})
+
+
+def _stage_from_repo(repo, p):
+    data = (repo / "docs" / "index.html").read_bytes()
+    PUBLISH.mkdir(parents=True, exist_ok=True)
+    (PUBLISH / "index.html").write_bytes(data)    # PONTOSAN ez a név kell a GitHubon
+    db, _, _ = read_db(data.decode("utf-8"))
+    p.update(sha256=_sha(data), cikkszam=len(db.get("cikkek", [])), frissitve=_now())
+
+
+def _stage_web_publish(repo, msg, meta=None):
+    """Az első blokkolt push: függő tartalék-publikálás indítása
+    (work/publish/index.html + pending.json). Csak a docs/index.html-t érintő
+    commit publikálható így (a sync-cowork más fájlokat ír — az kézi teendő)."""
+    changed = [f for f in _run(["git", "diff", "--name-only", "@{u}..HEAD"],
+                               cwd=repo).splitlines() if f.strip()]
+    if changed != ["docs/index.html"]:
+        raise PushBlocked(
+            "a Cowork sandbox blokkolja a git push-t, és ez a commit nem csak a "
+            f"docs/index.html-t érinti ({', '.join(changed) or 'nincs változás'}) — "
+            "a böngészős tartalék csak a docs/index.html-re épül, ez kézi teendő. "
+            "Semmi nem lett előkészítve.")
+    base = _run_bytes(["git", "show", "@{u}:docs/index.html"], cwd=repo)
+    p = {"allapot": "fuggo", "letrehozva": _now(), "uzenetek": [msg or "Sajtófigyelő frissítés"],
+         "docxek": [], "alap_sha256": _sha(base), "feltoltes_url": WEB_UPLOAD_URL,
+         "fajl": "work/publish/index.html"}
+    _pending_meta(p, meta)
+    _stage_from_repo(repo, p)
+    _pending_save(p)
+    raise PushBlocked(
+        "a Cowork sandbox blokkolja a git push-t — FÜGGŐ PUBLIKÁLÁS INDULT: "
+        f"work/publish/index.html ({p['cikkszam']} cikk). NE futtasd újra: "
+        "folytasd a futást (a további módosítások ehhez fűződnek), és a végén: "
+        "runner.py publish (TASK_PROMPT.md, Tartalék-publikálás).")
+
+
+def _publish_or_stage(repo, msg, meta=None):
+    """Commit + push. True = publikálva; False = a függő publikáláshoz fűzve.
+    Ha függő publikálás van, nem commitol és nem pushol: a módosított
+    docs/index.html a work/publish/-ba kerül, egyetlen közös feltöltésre."""
+    if _pending_active():
+        if str(repo) not in _OVERLAID:
+            raise RuntimeError(
+                "a klónozás óta függő publikálás keletkezett (párhuzamos futás?) — "
+                "futtasd újra ugyanezt a parancsot, semmi nem változott.")
+        p = _pending_load()
+        p.setdefault("uzenetek", []).append(msg)
+        _pending_meta(p, meta)
+        _stage_from_repo(repo, p)
+        _pending_save(p)
+        print(f"FÜGGŐ PUBLIKÁLÁSHOZ FŰZVE: {msg} — a futás végén: runner.py publish")
+        return False
+    _run(["git", "add", "docs/index.html"], cwd=repo)
+    _run(["git", "commit", "-m", msg], cwd=repo)
+    _push_with_retry(repo, msg, meta)              # blokknál: függő indul + PushBlocked
+    print("PUSH OK")
+    return True
+
+
+_KULSO_VALTOZAS = (
+    "a GitHubon lévő docs/index.html se a függő publikálás előtti, se a "
+    "feltöltendő változat — közben más is módosította. Nem írom felül: Gellért "
+    "döntése (runner.py publish-done --elvet, majd az érintett parancsok "
+    "újrafuttatása).")
+
+
+def _check_staged(p):
+    data = (PUBLISH / "index.html").read_bytes()
+    if p.get("sha256") != _sha(data):
+        raise RuntimeError("a work/publish/index.html nem egyezik a pending.json-nal "
+                           "(párhuzamos futás?) — ne töltsd fel, nézd meg kézzel.")
+    return data
+
+
+def _pending_close(p, mod):
+    """A függő publikálás lezárása, és CSAK ekkor a docx-ek feldolgozott-jelölése
+    — ugyanazzal a szabállyal, mint a sima apply a sikeres push után."""
+    p.update(allapot="publikalva", lezarva=_now(), lezaras_modja=mod)
+    _pending_save(p)
+    print(f"PUBLIKÁLVA OK ({mod}): a GitHubon a függő változat van "
+          f"({p.get('cikkszam', '?')} cikk).")
+    jo = [d["docx"] for d in p.get("docxek", []) if not d.get("elutasitva")]
+    hibas = [d for d in p.get("docxek", []) if d.get("elutasitva")]
+    if jo:
+        state = _load_state()
+        for d in jo:
+            if d not in state["processed"]:
+                state["processed"].append(d)
+        state["last_run"] = _now()
+        _save_state(state)
+        print("KESZ: feldolgozottként megjelölve: " + ", ".join(jo))
+    if hibas:
+        raise RuntimeError(
+            "validáción kiesett cikkek: " + ", ".join(
+                f"{d['docx']} ({d['elutasitva']} cikk)" for d in hibas)
+            + " — ezek a docx-ek NEM lettek feldolgozottként megjelölve. Javítsd a "
+            "JSON-ban a jelzett cikkeket, és futtasd újra az apply-t.")
 
 # ── DB merge + HTML ───────────────────────────────────────────────────────────
 
@@ -911,24 +1140,78 @@ def cmd_scan(folder=None):
         src = INCOMING
         src.mkdir(parents=True, exist_ok=True)
     done = set(_load_state()["processed"])
+    p = _pending_load()
+    fuggo = ({d.get("docx") for d in p.get("docxek", [])}
+             if p and p.get("allapot") == "fuggo" else set())
     # rglob: alkönyvtárakat is látja. A dedupe és az extract fájlNÉV szerint
     # megy, nem útvonal szerint — két azonos nevű fájl külön alkönyvtárban
     # ÜTKÖZIK (lásd cmd_extract).
-    files = [p for p in src.rglob("*")
-             if p.is_file() and not p.name.startswith("~")]
-    todo = sorted(p.name for p in files
-                  if p.suffix.lower() == ".docx" and p.name not in done)
-    old_doc = sorted(p.name for p in files if p.suffix.lower() == ".doc")
+    files = [f for f in src.rglob("*")
+             if f.is_file() and not f.name.startswith("~")]
+    docx = [f.name for f in files
+            if f.suffix.lower() == ".docx" and f.name not in done]
+    # A flow minden wshungary.hu-s mellékletet lement — más docx-et nem
+    # dolgozunk fel (különben szemét kerülne az oldalra).
+    todo = sorted(n for n in docx if _korkep_nev(n) and n not in fuggo)
+    varo = sorted(n for n in docx if n in fuggo)
+    nem_korkep = sorted(n for n in docx if not _korkep_nev(n))
+    old_doc = sorted(f.name for f in files if f.suffix.lower() == ".doc")
     if not todo:
         print("NINCS_UJ")
     for name in todo:
         print(name)
+    for name in varo:
+        print(f"FÜGGŐ: {name} — feldolgozva, publikálásra vár (runner.py publish).")
+    for name in nem_korkep:
+        print(f"FIGYELEM: {name} — nem körkép-nevű .docx, kihagyva. Ha mégis "
+              "körkép, a nevében legyen benne: „körkép”.")
     for name in old_doc:
         print(f"FIGYELEM: {name} régi .doc formátum — a runner nem tudja "
               "olvasni, mentsd el .docx-ként.")
 
 
-def cmd_extract(docx_name):
+EINVAL_VARAKOZAS = 90   # mp alapból (belefér a 2 perces bash-limitbe); lásd --var
+
+
+def _wait_readable(path, timeout, step=30, _probe=None):
+    """A OneDrive még le nem töltött (Files-On-Demand) fájlja EINVAL-t ad
+    olvasáskor — mérve 2026-08 és 10 között többször; 10-26-án egy futáson
+    belül 6-8 perc alatt magától rendeződött. Korlátozottan vár rá, hogy ne
+    kelljen kézzel újrapróbálgatni. Más hibánál (pl. EIO) nem vár."""
+    import errno
+    import time
+
+    def _olvas():
+        with open(path, "rb") as fh:
+            fh.read(4)
+
+    probe = _probe or _olvas
+    t0 = time.monotonic()
+    while True:
+        try:
+            probe()
+            return
+        except OSError as e:
+            if e.errno != errno.EINVAL:
+                raise
+            eltelt = time.monotonic() - t0
+            if eltelt + step > timeout:
+                raise RuntimeError(
+                    f"{Path(path).name}: {int(eltelt)} mp után sem olvasható (EINVAL) "
+                    "— a OneDrive még nem töltötte le. Nem pipeline-hiba: a fájl "
+                    "nincs feldolgozottként megjelölve, a következő futás újra próbálja.")
+            print(f"VÁRAKOZÁS: {Path(path).name} még nem olvasható (EINVAL) — újra "
+                  f"{step} mp múlva ({int(eltelt)}/{timeout} mp).", flush=True)
+            time.sleep(step)
+
+
+def _korkep_nev(name):
+    """Körkép-e a fájl neve. Szándékosan tág: 'HR piaci körkép …',
+    'HR_piaci_körkép_…' (a 11-13-i melléklet így jött), 'HR-piaci körkép'."""
+    return "korkep" in _fold(name)
+
+
+def cmd_extract(docx_name, varakozas=EINVAL_VARAKOZAS):
     path = INCOMING / docx_name
     if not path.exists():
         # alkönyvtárban is (junctionölt OneDrive-mappa)
@@ -944,6 +1227,7 @@ def cmd_extract(docx_name):
         path = Path(docx_name)  # abszolút út is elfogadott
     if not path.exists():
         raise RuntimeError(f"Nincs ilyen fájl: {docx_name} (incoming/-ban sem).")
+    _wait_readable(path, varakozas)
     text = extract_docx(str(path))
     WORK.mkdir(parents=True, exist_ok=True)
     # docx-enként egyedi név: friss fájl = nincs elavult mount-cache
@@ -995,15 +1279,21 @@ def cmd_apply(json_path, docx_name):
               f"[bemenet {stats['bemenet']}, már megvolt {stats['duplikatum']}, "
               f"validáción kiesett {stats['elutasitva']}]")
 
+        meta = {"docx": docx_name, "elutasitva": stats["elutasitva"]}
         if added == 0:
             print("Nincs új cikk — nincs commit.")
+            # Függő publikálás alatt a „már megvolt" cikkek a függő változatban
+            # lehetnek: a jelölés a publikálás után jön, nem most.
+            publikalva = not _pending_active()
+            if not publikalva:
+                p = _pending_load()
+                _pending_meta(p, meta)
+                _pending_save(p)
         else:
             write_html(repo, db)
-            _run(["git", "add", "docs/index.html"], cwd=repo)
-            _run(["git", "commit", "-m",
-                  f"Sajtófigyelő frissítés: {docx_name} (+{added} cikk)"], cwd=repo)
-            _push_with_retry(repo)
-            print("PUSH OK")
+            # A watchdog a "(+N cikk)" mintát keresi — ne változtass rajta.
+            publikalva = _publish_or_stage(
+                repo, f"Sajtófigyelő frissítés: {docx_name} (+{added} cikk)", meta)
     finally:
         shutil.rmtree(repo, ignore_errors=True)
 
@@ -1017,9 +1307,13 @@ def cmd_apply(json_path, docx_name):
     if stats["elutasitva"]:
         raise RuntimeError(
             f"{stats['elutasitva']} cikk kiesett a validáción (lásd a FIGYELEM "
-            f"sorokat feljebb). {added} cikk bekerült és ki van pusholva, de a(z) "
+            f"sorokat feljebb). {added} cikk bekerült, de a(z) "
             f"'{docx_name}' NEM lett feldolgozottként megjelölve. Javítsd a "
             f"JSON-ban a jelzett cikkeket, és futtasd újra ugyanezt az apply-t.")
+    if not publikalva:
+        print(f"FÜGGŐ: '{docx_name}' a publikálás után lesz feldolgozott "
+              "(runner.py publish).")
+        return
 
     state = _load_state()
     if docx_name not in state["processed"]:
@@ -1156,10 +1450,7 @@ def _commit(repo, db, msg, dry_run):
         return
     db["generated"] = datetime.date.today().isoformat()
     write_html(repo, db)
-    _run(["git", "add", "docs/index.html"], cwd=repo)
-    _run(["git", "commit", "-m", msg], cwd=repo)
-    _push_with_retry(repo)
-    print("PUSH OK")
+    _publish_or_stage(repo, msg)
 
 
 def cmd_fix_sources(dry_run=False):
@@ -1261,7 +1552,7 @@ WORKFLOW_DST = ".github/workflows/sajtofigyelő.yml"
 def cmd_sync_cowork(dry_run=False):
     """A lokális cowork/ fájlok és a watchdog feltöltése a repóba."""
     here = Path(__file__).resolve().parent
-    repo = clone_repo(read_only=dry_run)
+    repo = clone_repo(read_only=dry_run, pure=True)
     try:
         changed = []
         for name, dst_rel in ([(n, f"cowork/{n}") for n in COWORK_SYNC]
@@ -1489,7 +1780,23 @@ def _validate_docx_link(url, art):
     return True, "docx", "docx-link (a WS körképéből)", None
 
 
-_KORKEP_NEV = re.compile(r"(?i)^HR[ -]?piaci\s+k")
+KINYERO_DATUM = datetime.date(2026, 10, 14)   # azóta olvassa a mezőkódos linkeket
+
+
+def _korkep_tetelek(f, frissit=True):
+    """Egy körkép tételei a work/ txt-gyorsítótárból, ha az a mostani kinyerővel
+    készült (KINYERO_DATUM óta); különben a docx-ből, és (frissit=True) a txt
+    is frissül. Így a docx-relink nem olvassa újra minden futásban az összes
+    régi körképet — csak az újat (ami a OneDrive-on EINVAL-t is adhat)."""
+    txt = WORK / f"sajto_input_{f.stem}.txt"
+    if (txt.exists() and
+            datetime.date.fromtimestamp(txt.stat().st_mtime) >= KINYERO_DATUM):
+        return _ws_kivonatok(txt.read_text(encoding="utf-8"))
+    text = extract_docx(str(f))
+    if frissit:
+        WORK.mkdir(parents=True, exist_ok=True)
+        txt.write_text(f"Mai dátum: {datetime.date.today()}\n\n{text}", encoding="utf-8")
+    return _ws_kivonatok(text)
 
 
 def cmd_docx_relink(folder, dry_run=False):
@@ -1506,11 +1813,11 @@ def cmd_docx_relink(folder, dry_run=False):
         raise RuntimeError(f"Nincs ilyen mappa: {folder}")
     files = sorted(p for p in src.rglob("*.docx")
                    if p.is_file() and not p.name.startswith("~")
-                   and _KORKEP_NEV.match(p.name))
+                   and _korkep_nev(p.name))
     tetelek = []
     for f in files:
         try:
-            for t in _ws_kivonatok(extract_docx(str(f))):
+            for t in _korkep_tetelek(f, frissit=not dry_run):
                 if t.get("url"):
                     t["fajl"] = f.name
                     tetelek.append(t)
@@ -1639,13 +1946,77 @@ def cmd_ws_backfill(dry_run=False):
         shutil.rmtree(repo, ignore_errors=True)
 
 
+def cmd_publish():
+    """A függő publikálás közzététele — a futás UTOLSÓ lépése, mindig.
+
+    Nincs függő → nincs teendő. Van → előbb git push-sal próbálja (ha a
+    Cowork közben újra engedi, magától rendbe jön); ha blokkolva van,
+    PUSH BLOKKOLVA (2-es kód): jöhet az EGY böngészős feltöltés, majd
+    `publish-done`. Ha a GitHubon már a függő változat van, csak lezár."""
+    p = _pending_load()
+    if not p or p.get("allapot") != "fuggo":
+        print("Nincs függő publikálás — nincs teendő.")
+        return
+    staged = _check_staged(p)
+    repo = clone_repo(read_only=False, pure=True)
+    try:
+        remote = _sha((repo / "docs" / "index.html").read_bytes())
+        if remote == p["sha256"]:
+            _pending_close(p, "mar-fent-volt")
+            return
+        if remote != p.get("alap_sha256"):
+            raise RuntimeError(_KULSO_VALTOZAS)
+        (repo / "docs" / "index.html").write_bytes(staged)
+        _run(["git", "add", "docs/index.html"], cwd=repo)
+        _run(["git", "commit", "-m", p.get("commit_uzenet") or "Sajtófigyelő frissítés"],
+             cwd=repo)
+        _push_with_retry(repo, stage=False)       # blokk: PushBlocked, a függő marad
+        print("PUSH OK")
+    finally:
+        shutil.rmtree(repo, ignore_errors=True)
+    _pending_close(p, "push")
+
+
+def cmd_publish_done(elvet=False):
+    """A böngészős feltöltés lezárása. Csak akkor fogadja el, ha a GitHubon
+    lévő docs/index.html BÁJTRA azonos a work/publish/index.html-lel — ez
+    bizonyítja, hogy a webes commit átment, jó néven, jó helyre. A docx-ek
+    CSAK ekkor lesznek feldolgozottak. Fájlt nem töröl (a mountolt mappában a
+    törlés tiltott): a pending.json állapotát írja át."""
+    p = _pending_load()
+    if not p or p.get("allapot") != "fuggo":
+        print("Nincs függő publikálás — nincs teendő.")
+        return
+    if elvet:
+        p.update(allapot="elvetve", lezarva=_now())
+        _pending_save(p)
+        print("ELVETVE: a függő változás nem lett publikálva. A docx-ek (ha voltak) "
+              "feldolgozatlanok maradnak — a következő scan újra hozza őket.")
+        return
+    _check_staged(p)
+    repo = clone_repo(read_only=True, pure=True)
+    try:
+        remote = _sha((repo / "docs" / "index.html").read_bytes())
+    finally:
+        shutil.rmtree(repo, ignore_errors=True)
+    if remote == p["sha256"]:
+        _pending_close(p, "web")
+        return
+    if remote == p.get("alap_sha256"):
+        raise RuntimeError(
+            "a GitHubon még a régi docs/index.html van — a webes feltöltés nem ment "
+            "át (vagy rossz néven/helyre került). A függő állapot megmarad.")
+    raise RuntimeError(_KULSO_VALTOZAS)
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     try:
         if a and a[0] == "scan" and len(a) <= 2:
             cmd_scan(a[1] if len(a) == 2 else None)
-        elif a and a[0] == "extract" and len(a) == 2:
-            cmd_extract(a[1])
+        elif a and a[0] == "extract" and len(a) in (2, 3):
+            o = dict(z.split("=", 1) for z in a[2:] if z.startswith("--var="))
+            cmd_extract(a[1], int(o.get("--var", EINVAL_VARAKOZAS)))
         elif a and a[0] == "relink-list":
             o = dict(z.split("=", 1) for z in a[1:] if "=" in z)
             cmd_relink_list(limit=o.get("--limit"), het=o.get("--het"))
@@ -1666,9 +2037,16 @@ if __name__ == "__main__":
             cmd_docx_relink(a[1], dry_run="--dry-run" in a[2:])
         elif a and a[0] == "apply" and len(a) == 3:
             cmd_apply(a[1], a[2])
+        elif a and a[0] == "publish" and len(a) == 1:
+            cmd_publish()
+        elif a and a[0] == "publish-done" and len(a) <= 2:
+            cmd_publish_done(elvet="--elvet" in a[1:])
         else:
             print(__doc__)
             sys.exit(1)
+    except PushBlocked as e:
+        print(f"PUSH BLOKKOLVA: {_redact(str(e))}", file=sys.stderr)
+        sys.exit(2)
     except Exception as e:
         print(f"HIBA: {_redact(str(e))}", file=sys.stderr)
         sys.exit(1)

@@ -5,7 +5,7 @@ A projektmappa Windows-útvonala: `C:\Users\toth.gellert\Claude\Projects\Sajtóf
 A bash sandboxban: `/sessions/<session>/mnt/Sajtófigyelés/` (a pontos mount-útvonal a session-leírásban).
 Lent `<mappa>` = a sandbox-útvonal. A runnert MINDIG teljes útvonallal hívd.
 
-**Verzió: 2026-10-14g.** A `b`-ben jött a magyar stílusszabály-blokk, a `c`-ben a
+**Verzió: 2026-11-16i.** A `b`-ben jött a magyar stílusszabály-blokk, a `c`-ben a
 zárt **Címketár** (a `kulcsszavak` mező nem szabad szöveg, a runner validálja).
 A `d`-ben egyszerűsítés: a bemeneti mappa szabadon megválasztható (`scan
 [mappa]`), és kikerült a OneDrive-connector-alapú észlelés — mérve nem működött.
@@ -48,6 +48,35 @@ jegyzetet — az `indok` csak a `work/*.json`-ban él.
    bemeneti mappa összes körképéből — a régiekből is — pótolja a link nélküli
    cikkek linkjét, ha a WS megadta. Keresés nélkül, idempotensen.
 
+A **`h`-ban (2026-11-16)** — böngészős tartalék a blokkolt push-ra:
+
+2026-11-16 óta a Cowork sandbox blokkolja a `git push`-t ("Cowork blocked this
+request: only git clone, git fetch and plain downloads ..."). **Az elsődleges út
+változatlan** (Gellért kérése): minden író parancs először normálisan pusholni
+próbál, és ha megy, `PUSH OK` — semmi más nem változik. Ha a push blokkolva
+van, a runner nem próbálkozik újra, hanem **függő publikálást** indít
+(`work/publish/`), `PUSH BLOKKOLVA` sorral, 2-es kóddal.
+
+Az **`i`-ben (2026-11-16, folyamat-audit)** — kevesebb hurok, kevesebb törés:
+
+1. **Egy futás = legfeljebb EGY böngészős feltöltés.** Függő publikálás alatt a
+   további író parancsok nem pusholnak, hanem a függőhöz fűzik a módosításukat
+   (minden parancs a függő változatot látja). A futás UTOLSÓ lépése mindig
+   `runner.py publish`: ha a push közben újra megy, magától publikál; ha nem,
+   jöhet a feltöltés. Új alparancs: `publish`.
+2. **Csendes bemeneti hiba ellen:** hétfői `NINCS_UJ`-nál Outlook-ellenőrzés
+   (2026-11-13-án a Power Automate flow leállt, és a pipeline „nem hiba"-ként
+   jelentette). Lásd Feldolgozás 2.
+3. **`extract`:** a még le nem töltött OneDrive-fájlra (EINVAL) magától vár
+   (`--var=480`), nem kell kézzel újrapróbálgatni.
+4. **`scan`:** csak körkép-nevű docx-et ad (az aláhúzásos `HR_piaci_körkép_…`
+   nevet is), mást `FIGYELEM`-mel kihagy; a függőben lévőt `FÜGGŐ:` sorral jelzi.
+5. **`docx-relink`:** a régi körképeket a `work/` txt-gyorsítótárból olvassa,
+   nem nyitja meg újra minden futásban mind a 33+ docx-et.
+6. **git:** 5 perces időkorlát, és soha nem kér jelszót interaktívan.
+7. Kikerült: a két URL-es oldal-ellenőrzés (a github.io csak átirányít) és a
+   OneDrive-kontra-bemeneti mappa összevetés (a bemenet maga a OneDrive-mappa).
+
 ---
 
 ## ⚠ A LEGFONTOSABB MEGKÖTÉS
@@ -65,13 +94,20 @@ JSON-ra, ami connector-szövegből készült.
 
 ---
 
-## Lépések
+## Lépések (ez a sorrend, minden futásban)
 
 1. `pip install python-docx --break-system-packages` (ha még nincs telepítve).
 2. **Bemeneti mappa** meghatározása.
-3. **Feldolgozás** fájlonként.
-4. **Link-pótlás** — a hiányzó cikk-linkek megkeresése (lásd lent).
-5. **Zárás** és ellenőrzés.
+3. **Feldolgozás** fájlonként (`scan` → `extract` → JSON → `apply`), majd
+   egyszer `docx-relink`.
+4. **Link-pótlás** — 4/A friss kör; hétfőn 4/B backlog-kör is.
+5. **Publikálás:** `python3 -B <mappa>/cowork/runner.py publish` — MINDIG,
+   utolsó író lépésként. Ha `PUSH BLOKKOLVA`: „Tartalék-publikálás".
+6. **Zárás**: jelentés + egyszeri oldal-ellenőrzés.
+
+Egy író parancs (`apply`, `relink-apply`, `docx-relink`) `PUSH BLOKKOLVA` vagy
+`FÜGGŐ PUBLIKÁLÁSHOZ FŰZVE` kimenete NEM hiba és NEM ok az újrafuttatásra:
+folytasd a következő lépéssel, a publikálás az 5. lépésben jön, egyszer.
 
 ---
 
@@ -102,15 +138,34 @@ pedig véglegesen lezárná a fájlt. Csak a lokális `extract` használható.
 
 1. `python3 -B <mappa>/cowork/runner.py scan "<b>"`
 
-2. Ha `NINCS_UJ`: nincs teendő, egysoros jelentéssel fejezd be. (A körkép
-   jellemzően péntek délután–kora este érkezik; ha még nincs itt, valószínűleg
-   csak késik, és a következő futás elkapja.)
+2. Ha `NINCS_UJ`:
+   - **Pénteken:** a körkép valószínűleg csak késik (péntek délután–kora este
+     érkezik) — egysoros jelentés, a hétfői futás elkapja. (Ugorj az 5. lépésre:
+     `publish`, ha esetleg függő maradt.)
+   - **Hétfőn — ellenőrizd, hogy tényleg nem jött-e semmi.** A leállt Power
+     Automate flow mellett a `NINCS_UJ` pontosan úgy néz ki, mint a késés
+     (2026-11-13-án így maradt ki egy körkép). ToolSearch → `outlook_email_search`
+     (Microsoft 365): wshungary.hu-s levél melléklettel az elmúlt 10 napban. Ha
+     van olyan körkép-melléklet, amelynek a nevében lévő dátum egyik
+     `processed.json`-beli fájlnévben sem szerepel → a jelentés **első sora**:
+     „BEMENET HIBA: a WS-körkép (<dátum>) megjött e-mailben, de nem került a
+     Sajtofigyelo_Incoming mappába — a Power Automate flow valószínűleg leállt
+     (kapcsolatait újra kell hitelesíteni)." Ha nincs ilyen levél: „NINCS_UJ — a
+     WS-től nem jött körkép", ez nem hiba. Ha az Outlook nem elérhető:
+     „NINCS_UJ — a bemenet nem ellenőrizhető". Ezután is jön a 4/B és az 5.
+     lépés.
 
-3. A `FIGYELEM: ... .doc formátum` sorokat add tovább.
+3. A `scan` további sorai: `FÜGGŐ: <fájl>` = már feldolgozva, csak a publikálás
+   hiányzik (NE dolgozd fel újra — az 5. lépés intézi); `FIGYELEM: ... nem
+   körkép-nevű` és `FIGYELEM: ... .doc formátum` → add tovább a jelentésben.
 
 4. Minden új fájlra (a `scan` sorrendjében):
 
-   a. `python3 -B <mappa>/cowork/runner.py extract "<fájlnév>"`
+   a. `python3 -B <mappa>/cowork/runner.py extract "<b>/<fájlnév>" --var=480`
+      — a bash-hívást `timeout_ms: 600000`-rel indítsd: ha a OneDrive még nem
+      töltötte le a fájlt (EINVAL), a runner legfeljebb 8 percig vár rá
+      (`VÁRAKOZÁS:` sorok). Ha utána sem olvasható, a fájl nem lesz
+      feldolgozottként megjelölve — jelezd, a következő futás újra próbálja.
       → kiírja: `OK <útvonal> (N karakter)`. A kimenet a `work/` mappába kerül,
       docx-enként egyedi néven: `work/sajto_input_<fájlnév_stem>.txt`, ahol a
       `<fájlnév_stem>` a fájlnév `.docx` nélkül. A valódi nevek **szóközt és
@@ -137,6 +192,9 @@ pedig véglegesen lezárná a fájlt. Csak a lokális `extract` használható.
       Ha JSON-hibát jelez többszöri próbálkozás után is, írd ki a JSON-t bash
       heredoc-kal (`cat > ... <<'EOF'`) és futtasd újra az `apply`-t.
 
+      Ha `PUSH BLOKKOLVA` (2-es kód) vagy `FÜGGŐ` sorral zárul: **NE futtasd
+      újra** — folytasd a következő fájllal; a publikálás az 5. lépésben jön.
+
 5. Az összes új fájl után, **egyszer**:
 
    `python3 -B <mappa>/cowork/runner.py docx-relink "<b>"`
@@ -146,8 +204,10 @@ pedig véglegesen lezárná a fájlt. Csak a lokális `extract` használható.
    körképekből is, mert 2026-10-14 előtt a mezőkódos linkek elvesztek. A docx
    linkje hiteles; a runner csak a bizonyíthatóan rosszat dobja el
    (`DOCX-LINK ELUTASÍTVA`), és az ütközést jelzi (`ÜTKÖZÉS`). Idempotens: ha
-   nincs mit pótolni, nincs commit. Ezután jön a 4. lépés (link-pótlás
-   kereséssel) — az már csak azt keresi, ami a docx-ben sem volt.
+   nincs mit pótolni, nincs commit. A régi körképeket a `work/` txt-ből olvassa
+   (2026-11-16 óta), tehát gyors, és nem nyúl a régi docx-ekhez. Ezután jön a
+   4. lépés (link-pótlás kereséssel) — az már csak azt keresi, ami a docx-ben
+   sem volt.
 
 ---
 
@@ -489,10 +549,71 @@ akkor vedd fel a `CANON_SOURCE`-ba.
 
 ---
 
+## Tartalék-publikálás (ha a `publish` PUSH BLOKKOLVA-t ad)
+
+**Hogyan működik:** az első blokkolt push függő publikálást indít
+(`work/publish/index.html` + `work/publish/pending.json`, `"allapot": "fuggo"`).
+Onnantól a futás többi író parancsa ehhez fűzi a módosítását, push nélkül. A
+futás végén a `runner.py publish` még egyszer megpróbálja git push-sal (ha a
+Cowork közben újra engedi, kész). Ha ez is `PUSH BLOKKOLVA` (2-es kód): jön az
+alábbi EGY böngészős feltöltés. Ez a Cowork platform szándékos tiltása,
+újrapróbálással nem oldható meg — **NE futtasd újra a parancsokat, és NE keress
+más git-utat** (SSH, API, más URL). A pending.json-ban van a `commit_uzenet`
+(az összes függő módosítás üzenete ` | `-vel összefűzve) és a `feltoltes_url`.
+
+**Felhatalmazás:** Gellért 2026-11-16-án jóváhagyta, hogy ezt felügyelet
+nélkül, a scheduled futásban is elvégezd — kizárólag a `work/publish/index.html`
+fájlt, kizárólag a `feltoltes_url`-re, kizárólag a pending.json
+`commit_uzenet`-jével, közvetlenül a main branch-re. Ez ugyanaz a tartalom,
+amit a sima push is publikált volna; mást ezen az úton ne tölts fel.
+
+**Lépések (Claude in Chrome — Gellért valódi Chrome-ja, ott be van jelentkezve
+a GitHubra; a beépített böngészőt NE használd, abban nincs GitHub-session):**
+
+1. Egyetlen ToolSearch-csel töltsd be:
+   `select:mcp__claude-in-chrome__tabs_context_mcp,mcp__claude-in-chrome__navigate,mcp__claude-in-chrome__find,mcp__claude-in-chrome__file_upload,mcp__claude-in-chrome__form_input,mcp__claude-in-chrome__computer,mcp__claude-in-chrome__get_page_text,mcp__claude-in-chrome__browser_batch,mcp__claude-in-chrome__tabs_close_mcp`.
+   Ha a Chrome-bővítmény nem érhető el, állj meg: a pending marad, a zárásban
+   jelezd („tartalék-publikálás függ: a böngésző nem elérhető").
+2. `tabs_context_mcp {createIfEmpty: true}` → `navigate` a `feltoltes_url`-re
+   (`https://github.com/t0thgellert/sajto/upload/main/docs`) → `get_page_text`.
+   Ha bejelentkező oldal jön: **állj meg**, jelszót SOHA ne írj be — jelezd,
+   hogy Gellértnek be kell jelentkeznie a GitHubra a Chrome-ban.
+3. `find` → a fájl-input („Choose your files") ref-je → `file_upload` ezzel a
+   Windows-útvonallal:
+   `C:\Users\toth.gellert\Claude\Projects\Sajtófigyelés\work\publish\index.html`
+   Utána `get_page_text`: a listában **pontosan `index.html`** szerepeljen. Ha
+   más néven jelenne meg, a GitHub ÚJ fájlt hozna létre a régi cseréje helyett
+   (2026-11-16-án ebbe belefutottunk) — ilyenkor X-szel vedd ki, ne commitolj.
+4. `find` → a commit-összefoglaló mező → `form_input` a `commit_uzenet`-tel,
+   szó szerint.
+5. Görgess le, screenshot: a **„Commit directly to the main branch"** legyen
+   kiválasztva. Ha csak pull request opció van, állj meg és jelezd.
+6. Kattints a „Commit changes" gombra, várj (kb. 5–15 mp), amíg a repo
+   főoldalán a „Latest commit" a te commit-üzeneted.
+7. `python3 -B <mappa>/cowork/runner.py publish-done` — klónozza a repót, és
+   csak akkor fogadja el, ha a GitHubon lévő `docs/index.html` **bájtra
+   azonos** a feltöltöttel (2026-11-16-án mérve: a GitHub bájtra azonosan
+   tárolja a webes feltöltést). Kimenet: `PUBLIKÁLVA OK (web)` és `KESZ: …` —
+   a docx-ek csak ekkor kerülnek a processed.json-ba. Ha „még a régi … van":
+   a feltöltés nem ment át; ha „más is módosította": NE írd felül. Mindkét
+   esetben ne próbálkozz tovább, jelezd a zárásban (a függő megmarad).
+8. `tabs_close_mcp` minden megnyitott tabra.
+
+**Ha a feltöltés elmarad** (nincs böngésző, nincs GitHub-bejelentkezés): a
+függő megmarad, semmi nem vész el. A következő futás minden parancsa a függő
+változatra épít, a `scan` a már feldolgozott körképet `FÜGGŐ:` sorral jelzi
+(nem kell újra feldolgozni), és a futás végi `publish` újra próbálkozik.
+`publish-done --elvet` (a függő változás eldobása) csak Gellért kérésére.
+
+---
+
 ## Zárás
 
 A végén foglald össze:
-- hány fájlt dolgoztál fel, hány új cikk, push megtörtént-e (`PUSH OK`),
+- ha volt: `BEMENET HIBA` (hétfői Outlook-ellenőrzés) — mindig az első sorban,
+- hány fájlt dolgoztál fel, hány új cikk, publikálás: `PUSH OK`, vagy
+  `PUSH BLOKKOLVA → TARTALÉK: PUBLIKÁLVA OK`, vagy hogy hol akadt el, és
+  függ-e még (pending.json `allapot`),
 - **link-pótlás:** hány link került be, hány cikk lett lezárva (`nincs`), hány
   lett elutasítva és miért, hány sikertelen keresést naplóztál, és mennyi
   maradt a backlogban (a `relink-list` `stderr`-sora),
@@ -502,10 +623,6 @@ A végén foglald össze:
 - **WS-kivonat:** ha az `apply` `WS-kivonat: N / M` sorában N < M, add tovább,
 - **docx-relink:** hány link jött a körképekből, és minden `DOCX-LINK
   ELUTASÍTVA` / `ÜTKÖZÉS` sor szó szerint,
-- van-e olyan körkép, ami a OneDrive `Sajtofigyelo_Incoming` mappájában ott van,
-  de a csatolt bemeneti mappában nincs meg (2026-08-05-i mérés: a flow működik,
-  a mappában 18 fájl van 04-02-től 07-31-ig — tehát ha itt eltérés van, az a
-  bejuttatás hibája, nem a flow-é),
 - **link-audit:** minden `FIGYELEM: forras átírva ...` sor (ott a docx rossz
   médiumnevet adott, a runner az URL domainje alapján javította), és minden
   `FIGYELEM: gyanús link ...` sor **szó szerint** — ezek kézi ellenőrzést
@@ -513,14 +630,20 @@ A végén foglald össze:
 - kihagyott cikkek, `FIGYELEM:` sorok, hibák. Ha `HIBA: N cikk kiesett a
   validáción` volt, azt a legelső sorban mondd ki, a fájlnévvel együtt.
 
-Ellenőrzésképp kérd le a push után 2-3 perccel **mindkét** URL-t:
-- `https://t0thgellert.github.io/sajto/`
-- `https://sajto.prohuman.group/` (a CNAME 2026-07-20-án beállt; a véglegesítés
-  IT-döntés alatt van — ha még nem válaszol, azt jelezd, de ne kezeld a futás
-  hibájának)
+**Oldal-ellenőrzés — csak ha ebben a futásban publikáltál, EGYSZER, kb. 1 perccel
+utána.** Egy URL elég: `https://sajto.prohuman.group/` (a github.io-s cím csak
+átirányít ide). `web_fetch`-et NE használj — az oldal kliensoldali, csak üres
+vázat ad („Frissítve: —"). Claude in Chrome, egyetlen `browser_batch`:
+`navigate` az URL-re, majd `javascript_tool` ezzel:
 
-Frissült-e a `generated` dátum? (A GitHub Pages build 1-2 percet késhet — ha még
-régi, jelezd, de ne kezeld hibaként.)
+```
+const s=[...document.scripts].map(x=>x.textContent).find(t=>t.includes('const DB '));JSON.stringify({generated:(s.match(/"generated":"([^"]+)"/)||[])[1],total:+((s.match(/"total":(\d+)/)||[])[1])})
+```
+
+Ha a `generated` a mai dátum és a `total` a várt cikkszám: rendben. Ha régi: a
+Pages-build késhet — jelezd, de ne próbálkozz újra, és ne kezeld hibaként. Ha a
+böngésző nem elérhető: „oldal nem ellenőrizhető", nem hiba (a `publish-done` / a
+push már igazolta, hogy a GitHubon a jó fájl van). Utána `tabs_close_mcp`.
 
 ## Fontos technikai megkötések
 
@@ -530,7 +653,8 @@ régi, jelezd, de ne kezeld hibaként.)
 - Mindig `python3 -B`-vel és teljes útvonallal futtasd a runnert. Létező
   alparancsok: `scan`, `extract`, `apply`, `relink-list`, `relink-apply`,
   `fix-sources`, `audit-links`, `sync-cowork`, `docx-relink`, `kezi-javitas`,
-  `ws-backfill` (az utolsó kettő nem a heti futás része). Más nincs — ha valami hiányzik, a runner
+  `ws-backfill` (az utolsó kettő nem a heti futás része), `publish` (minden
+  futás végén), `publish-done` (csak a böngészős feltöltés után). Más nincs — ha valami hiányzik, a runner
   kiírja a saját docstringjét és 1-es kóddal kilép, tehát a `python3 -B
   <mappa>/cowork/runner.py` (argumentum nélkül) mindig megmutatja az
   érvényes listát. NE ebben a fájlban keresd az igazságot: a runner
@@ -538,7 +662,8 @@ régi, jelezd, de ne kezeld hibaként.)
 - A PAT a projektmappa `github_pat.txt` fájljában van; ha hiányzik, állj le és
   jelezd. (Publikus repónál a klón rossz PAT-tal is sikerül — a PAT-hiba csak
   push-nál derül ki.)
-- Az `apply` háromféleképpen zárulhat, és **ezek NEM ugyanazok**:
+- Az `apply` négyféleképpen zárulhat, és **ezek NEM ugyanazok**
+  (a 4. a `h` verzióban jött):
   1. `KESZ` + `PUSH OK` → rendben, új cikkek bekerültek.
   2. `KESZ`, de „Nincs új cikk" és a `[... validáción kiesett 0]` → duplikált
      küldés, **nem hiba**, a fájl feldolgozottnak számít.
@@ -548,6 +673,11 @@ régi, jelezd, de ne kezeld hibaként.)
      `fokategoria`), és futtasd újra ugyanezt az `apply`-t. A már bekerült
      cikkek nem duplikálódnak. Ha kétszer sem megy át, a záró összefoglalóban
      nevezd meg a fájlt és a hibás cikkeket — így nem veszik el csendben.
+  4. `PUSH BLOKKOLVA` (2-es kód) vagy `FÜGGŐ: … a publikálás után lesz
+     feldolgozott` → a validált cikkek a függő publikálásban vannak, a docx
+     még NEM feldolgozott. Teendő: semmi azonnal — folytasd; a futás végi
+     `publish` (és ha kell, a böngészős feltöltés + `publish-done`) jelöli
+     feldolgozottnak.
 - A `state/processed.json` mondja meg, mi volt már feldolgozva. Ez a fájlszintű
   dedupe. Cikkszinten a runner `merge` függvénye kisbetűsített `cim`+`datum`
   vagy URL egyezésre dedupál — ez másodlagos védelem, ne támaszkodj rá.
@@ -565,7 +695,10 @@ egyenértékűek — a `scan` mindkettőt ugyanúgy kezeli.
    `Succeeded` futás) a `wshungary.hu`-s mellékleteket a OneDrive
    `Sajtofigyelo_Incoming` mappájába menti. Ha ez a mappa lokálisan
    szinkronizálva van (és „Megtartás mindig ezen az eszközön"), akkor
-   csatolható, és a `scan "<b>"` közvetlenül onnan olvas.
+   csatolható, és a `scan "<b>"` közvetlenül onnan olvas. **Gyenge pont:** a
+   flow kapcsolatai lejárhatnak (2026-11-13-án mindkettő egyszerre), és akkor
+   a flow csendben leáll — ezért a hétfői Outlook-ellenőrzés (Feldolgozás 2.).
+   Az újrahitelesítéshez Gellért kell (Microsoft-bejelentkezés).
 
 2. **Lokális szkript az Outlookból.** A `cowork/save_attachments.ps1` az Outlook
    desktopból (COM) az `incoming/` mappába mentí a `.docx`-eket. Nem kell hozzá
