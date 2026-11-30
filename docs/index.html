@@ -931,12 +931,25 @@ const SECTIONS = {
   versenytars:{ label: 'Versenytársakra vonatkozó megjelenések',   cls: 'sh-verseny',  dot: 'dot-verseny',  badge: 'badge-verseny' },
 };
 
+// Legfrissebb elöl. A DB a beérkezés sorrendjében áll (ART-0001 a legrégebbi),
+// egy körképen belül pedig a körkép saját sorrendjében, ami nem dátumrend. A
+// csoportosítás előtt rendezünk, így a szekció és az alkategória első kártyája is
+// a legfrissebb, és az alkategóriák a legfrissebb cikkük szerint követik egymást.
+// Az ISO dátum szövegként is helyesen rendeződik; azonos napon belül a sort()
+// stabil, tehát a körkép eredeti sorrendje marad. Dátum nélküli cikk a végére kerül.
+function byDatumDesc(a, b) {
+  const x = a.datum || '', y = b.datum || '';
+  return x < y ? 1 : x > y ? -1 : 0;
+}
+
 function renderArticles(articles) {
   const container = document.getElementById('content');
   if (!articles.length) {
     container.innerHTML = `<div class="empty"><span class="empty-icon">🔍</span>Nincs találat a megadott szűrési feltételekre.</div>`;
     return;
   }
+  articles = [...articles].sort(byDatumDesc);
+
   // Group by fokategoria
   const groups = { prohuman: [], piac: [], versenytars: [] };
   articles.forEach(a => { if (groups[a.fokategoria]) groups[a.fokategoria].push(a); });
